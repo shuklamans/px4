@@ -2624,8 +2624,11 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 		if (_launch_detection_status_sub.copy(&launch_detection_status)
 		    && (ekf2_timestamps.timestamp < launch_detection_status.timestamp + 3_s)) {
 
+			// STATE_IDLE covers the whole pre-launch ground phase of the RATO launch state
+			// machine (engine spool-up/hold/pre-launch-check/await-launch), during which the
+			// vehicle is stationary on the ground waiting for RATO ignition.
 			flags.constant_pos = (launch_detection_status.launch_detection_state ==
-					      launch_detection_status_s::STATE_WAITING_FOR_LAUNCH);
+					      launch_detection_status_s::STATE_IDLE);
 		}
 
 		_ekf.setSystemFlagData(flags);

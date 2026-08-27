@@ -122,6 +122,15 @@ private:
 
 	matrix::Dcmf _R{matrix::eye<float, 3>()};
 
+	// Last roll/yaw readings trusted as well-conditioned (see updateGuardedRollYaw() in the
+	// .cpp): roll and yaw extraction from a DCM share the classic 3-2-1 Euler gimbal-lock
+	// singularity as pitch approaches +/-90 deg, so these are frozen rather than updated with
+	// numerically arbitrary values whenever actual/setpoint pitch is close to the pole.
+	float _roll_actual_last{0.f};
+	float _roll_sp_last{0.f};
+	float _yaw_actual_last{0.f};
+	float _yaw_sp_last{0.f};
+
 	perf_counter_t _loop_perf;
 
 	hrt_abstime _last_run{0};

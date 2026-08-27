@@ -51,16 +51,33 @@ if (gz-transport_FOUND)
     file(MAKE_DIRECTORY ${PX4_GZ_PLUGIN_OUTPUT_DIR})
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PX4_GZ_PLUGIN_OUTPUT_DIR})
 
+    # optical_flow fetches PX4-OpticalFlow from GitHub at configure/build time (see
+    # optical_flow/optical_flow.cmake). That's a hard requirement on network access to
+    # github.com, unrelated to the rest of the plugin set, so make it possible to skip on a
+    # machine without that access (pass -DPX4_GZ_ENABLE_OPTICAL_FLOW=OFF to cmake).
+    option(PX4_GZ_ENABLE_OPTICAL_FLOW "Build the optical_flow Gazebo plugin (requires network access to fetch PX4-OpticalFlow from GitHub)" ON)
+
+    set(PX4_GZ_PLUGIN_TARGETS MovingPlatformController TemplatePlugin RATOLaunchPlugin HolddownReleasePlugin JetEnginePlugin)
+
     # Add our plugins as subdirectories
-    add_subdirectory(optical_flow)
+    if (PX4_GZ_ENABLE_OPTICAL_FLOW)
+        add_subdirectory(optical_flow)
+        list(APPEND PX4_GZ_PLUGIN_TARGETS OpticalFlowSystem)
+    endif()
+
     add_subdirectory(template_plugin)
     add_subdirectory(gstreamer)
     add_subdirectory(moving_platform_controller)
 
+    # Custom plugins
+    add_subdirectory(RATOLaunch)
+    add_subdirectory(holddownrelease)
+    add_subdirectory(jetengine)
+
     # Add an alias target for each plugin
     if (TARGET GstCameraSystem)
-        add_custom_target(px4_gz_plugins ALL DEPENDS OpticalFlowSystem MovingPlatformController TemplatePlugin GstCameraSystem)
-    else()
-        add_custom_target(px4_gz_plugins ALL DEPENDS OpticalFlowSystem MovingPlatformController TemplatePlugin)
+        list(APPEND PX4_GZ_PLUGIN_TARGETS GstCameraSystem)
     endif()
+
+    add_custom_target(px4_gz_plugins ALL DEPENDS ${PX4_GZ_PLUGIN_TARGETS})
 endif()

@@ -32,5 +32,5 @@
 ############################################################################
 
 px4_add_library(launchdetection
-	LaunchDetector.cpp
+	RatoLaunch.cpp
 )

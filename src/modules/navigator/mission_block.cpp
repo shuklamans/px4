@@ -201,8 +201,12 @@ MissionBlock::is_mission_item_reached_or_completed()
 
 		} else if (_mission_item.nav_cmd == NAV_CMD_TAKEOFF
 			   && _navigator->get_vstatus()->vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING) {
-			/* fixed-wing takeoff is reached once the vehicle has exceeded the takeoff altitude */
-			if (_navigator->get_global_position()->alt > mission_item_altitude_amsl) {
+			/* fixed-wing takeoff is reached once the vehicle has exceeded the takeoff altitude, unless
+			 * a custom launch controller (e.g. RATO) is still actively driving the climb-out and hasn't
+			 * handed over to normal flight control yet (ballistic altitude can exceed the clearance
+			 * altitude before that handover happens) */
+			if (_navigator->get_global_position()->alt > mission_item_altitude_amsl
+			    && !_navigator->get_position_controller_status().launch_climbout_active) {
 				_waypoint_position_reached = true;
 			}
 

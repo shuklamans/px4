@@ -39,6 +39,33 @@ using namespace matrix;
 using math::constrain;
 using math::radians;
 
+namespace
+{
+// Guard band, measured from the +/-90 deg pole, within which the roll extraction below is no
+// longer trusted.
+constexpr float kGimbalLockGuardRad = 0.0872664626f; // 5 deg
+
+// Body roll (atan2(R(2,1), R(2,2))) and yaw (atan2(R(1,0), R(0,0))) extracted from a DCM share
+// the classic 3-2-1 Euler gimbal-lock singularity as pitch approaches +/-90 deg: only their
+// sum/difference stays well-defined at the pole, so each individually becomes noise-dominated
+// and can swing by tens of degrees between updates for a negligible change in actual attitude.
+// Fed into RollController::control_roll() (`roll_setpoint - roll`) or
+// WheelController::control_attitude() (`wrap_pi(yaw_setpoint - yaw)`), that commands an equally
+// spurious body rate. pitch (asin(-R(2,0))) has no such issue and is used as-is via Eulerf
+// elsewhere; only roll and yaw need guarding here. Freeze both rather than update them with a
+// numerically arbitrary value whenever pitch is close to the pole. control_yaw() itself (the
+// primary attitude loop's coordinated-turn law) takes no yaw angle at all, so it isn't exposed
+// to this -- the yaw guard exists for WheelController::control_attitude() (ground/taxi steering)
+// and vehicle_manual_poll()'s heading passthrough.
+void updateGuardedRollYaw(const matrix::Dcmf &R, float pitch, float &roll_hold, float &yaw_hold)
+{
+	if (fabsf(pitch) < (M_PI_2_F - kGimbalLockGuardRad)) {
+		roll_hold = atan2f(R(2, 1), R(2, 2));
+		yaw_hold = atan2f(R(1, 0), R(0, 0));
+	}
+}
+} // namespace
+
 FixedwingAttitudeControl::FixedwingAttitudeControl(bool vtol) :
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers),
@@ -253,8 +280,9 @@ void FixedwingAttitudeControl::Run()
 		}
 
 		const matrix::Eulerf euler_angles(_R);
+		updateGuardedRollYaw(_R, euler_angles.theta(), _roll_actual_last, _yaw_actual_last);
 
-		vehicle_manual_poll(euler_angles.psi());
+		vehicle_manual_poll(_yaw_actual_last);
 
 		vehicle_attitude_setpoint_poll();
 
@@ -325,18 +353,19 @@ void FixedwingAttitudeControl::Run()
 
 				if (q_sp.isAllFinite()) {
 					const Eulerf euler_sp(q_sp);
-					const float roll_sp = euler_sp.phi();
+					updateGuardedRollYaw(matrix::Dcmf(q_sp), euler_sp.theta(), _roll_sp_last, _yaw_sp_last);
+					const float roll_sp = _roll_sp_last;
 					const float pitch_sp = euler_sp.theta();
 
-					_roll_ctrl.control_roll(roll_sp, _yaw_ctrl.get_euler_rate_setpoint(), euler_angles.phi(),
+					_roll_ctrl.control_roll(roll_sp, _yaw_ctrl.get_euler_rate_setpoint(), _roll_actual_last,
 								euler_angles.theta());
-					_pitch_ctrl.control_pitch(pitch_sp, _yaw_ctrl.get_euler_rate_setpoint(), euler_angles.phi(),
+					_pitch_ctrl.control_pitch(pitch_sp, _yaw_ctrl.get_euler_rate_setpoint(), _roll_actual_last,
 								  euler_angles.theta());
-					_yaw_ctrl.control_yaw(roll_sp, _pitch_ctrl.get_euler_rate_setpoint(), euler_angles.phi(),
+					_yaw_ctrl.control_yaw(roll_sp, _pitch_ctrl.get_euler_rate_setpoint(), _roll_actual_last,
 							      euler_angles.theta(), get_airspeed_constrained());
 
 					if (wheel_control) {
-						_wheel_ctrl.control_attitude(euler_sp.psi(), euler_angles.psi());
+						_wheel_ctrl.control_attitude(_yaw_sp_last, _yaw_actual_last);
 
 					} else {
 						_wheel_ctrl.reset_integrator();

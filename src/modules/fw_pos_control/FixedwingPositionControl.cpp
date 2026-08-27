@@ -48,12 +48,50 @@ using matrix::Vector2d;
 using matrix::Vector3f;
 using matrix::wrap_pi;
 
+namespace
+{
+// Maps the detailed RATO launch state machine's internal state onto the coarse
+// launch_detection_status_s::STATE_* enum, which is the stable interface consumed by
+// EKF2 (constant_pos gating), the fixed-wing land detector, and the airspeed selector.
+// Only STATE_IDLE and STATE_FLYING are load-bearing there (checked via ==/< comparisons);
+// the remaining values are chosen purely to keep logs/ground-station readouts sensible.
+uint8_t mapRatoStateToLegacyLaunchDetectionState(rato_launch::State state)
+{
+	switch (state) {
+	case rato_launch::State::INIT:
+	case rato_launch::State::ENGINE_SPOOLUP:
+	case rato_launch::State::ENGINE_HOLD_THRUST:
+	case rato_launch::State::PRE_LAUNCH_CHECK:
+	case rato_launch::State::RATO_AWAIT_LAUNCH:
+		// vehicle is still stationary on the ground waiting for RATO ignition
+		return launch_detection_status_s::STATE_IDLE;
+
+	case rato_launch::State::RATO_LAUNCHED:
+		return launch_detection_status_s::STATE_RATO_BOOST_FREE;
+
+	case rato_launch::State::STABILIZE:
+		return launch_detection_status_s::STATE_RATO_BURNOUT;
+
+	case rato_launch::State::CLIMB:
+		return launch_detection_status_s::STATE_INITIAL_CLIMB;
+
+	case rato_launch::State::FLYING:
+		return launch_detection_status_s::STATE_FLYING;
+
+	case rato_launch::State::LAUNCH_ABORT:
+	case rato_launch::State::SAFE_STATE:
+	default:
+		return launch_detection_status_s::STATE_LAUNCH_ABORT;
+	}
+}
+} // namespace
+
 FixedwingPositionControl::FixedwingPositionControl(bool vtol) :
 	ModuleParams(nullptr),
 	WorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers),
 	_attitude_sp_pub(vtol ? ORB_ID(fw_virtual_attitude_setpoint) : ORB_ID(vehicle_attitude_setpoint)),
 	_loop_perf(perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")),
-	_launchDetector(this),
+	_ratoLaunch(this),
 	_runway_takeoff(this)
 #ifdef CONFIG_FIGURE_OF_EIGHT
 	, _figure_eight(_npfg, _wind_vel, _eas2tas)
@@ -67,6 +105,7 @@ FixedwingPositionControl::FixedwingPositionControl(bool vtol) :
 	_pos_ctrl_landing_status_pub.advertise();
 	_tecs_status_pub.advertise();
 	_launch_detection_status_pub.advertise();
+	_rato_launch_status_pub.advertise();
 	_landing_gear_pub.advertise();
 
 	_flaps_setpoint_pub.advertise();
@@ -321,6 +360,11 @@ FixedwingPositionControl::vehicle_attitude_poll()
 		_pitch = euler_angles(1);
 		_yaw = euler_angles(2);
 
+		_att_q = Quatf(att.q);
+		_rollrate = rates(0);
+		_pitchrate = rates(1);
+		_attitude_valid = true;
+
 		Vector3f body_acceleration = R.transpose() * Vector3f{_local_pos.ax, _local_pos.ay, _local_pos.az};
 		_body_acceleration_x = body_acceleration(0);
 
@@ -490,6 +534,7 @@ FixedwingPositionControl::status_publish()
 	pos_ctrl_status.timestamp = hrt_absolute_time();
 
 	pos_ctrl_status.type = _position_sp_type;
+	pos_ctrl_status.launch_climbout_active = _rato_launch_climbout_active;
 
 	_pos_ctrl_status_pub.publish(pos_ctrl_status);
 }
@@ -1518,6 +1563,9 @@ FixedwingPositionControl::control_auto_takeoff(const hrt_abstime &now, const flo
 	const bool is_low_height = checkLowHeightConditions();
 
 	if (_runway_takeoff.runwayTakeoffEnabled()) {
+		// RatoLaunch does not run on the runway-takeoff path
+		_rato_launch_climbout_active = false;
+
 		if (!_runway_takeoff.isInitialized()) {
 			_runway_takeoff.init(now, _yaw, global_position);
 			_takeoff_ground_alt = _current_altitude;
@@ -1626,23 +1674,79 @@ FixedwingPositionControl::control_auto_takeoff(const hrt_abstime &now, const flo
 		}
 
 	} else {
-		/* Perform launch detection */
-		if (!_skipping_takeoff_detection && _param_fw_laun_detcn_on.get() &&
-		    _launchDetector.getLaunchDetected() < launch_detection_status_s::STATE_FLYING) {
+		/* Assemble inputs for and run the RATO (rocket-assisted takeoff) launch state machine */
+		rato_launch::Input rato_input{};
+		rato_input.now = now;
+		rato_input.dt_s = control_interval;
+		rato_input.enabled = !_skipping_takeoff_detection && _param_fw_laun_detcn_on.get();
+		rato_input.armed = _control_mode.flag_armed;
+		rato_input.landed = _landed;
+		rato_input.auto_takeoff_active = true;
+		rato_input.health_valid = PX4_ISFINITE(_body_acceleration_x);
 
-			if (_control_mode.flag_armed) {
-				/* Perform launch detection */
+		// Operator GO/SAFE/ABORT authorization, issued via `rato_cmd go|safe|abort`. Subscription
+		// update() is only true for the single cycle a new command arrives, giving exactly the
+		// one-shot edge semantics rato_launch::Input expects (see RatoLaunchCommand.msg).
+		rato_launch_command_s rato_cmd{};
 
-				/* Detect launch using body X (forward) acceleration */
-				_launchDetector.update(control_interval, _body_acceleration_x);
+		if (_rato_launch_command_sub.update(&rato_cmd)) {
+			switch (rato_cmd.command) {
+			case rato_launch_command_s::CMD_GO:
+				rato_input.go_command = true;
+				break;
+
+			case rato_launch_command_s::CMD_SAFE:
+				rato_input.safe_command = true;
+				break;
+
+			case rato_launch_command_s::CMD_ABORT:
+				rato_input.abort_command = true;
+				break;
 			}
-
-		} else	{
-			/* no takeoff detection --> fly */
-			_launchDetector.forceSetFlyState();
 		}
 
-		if (!_launch_detected && _launchDetector.getLaunchDetected() > launch_detection_status_s::STATE_WAITING_FOR_LAUNCH) {
+		// TODO(RATO): wire real booster separation telemetry instead of these placeholders
+		rato_input.separation_confirmed = false;
+		rato_input.booster_retained = false;
+
+		// TODO(RATO): wire real jet engine RPM telemetry instead of this placeholder
+		rato_input.engine_status_valid = false;
+		rato_input.engine_ready = false;
+		rato_input.engine_stable = false;
+		rato_input.engine_rpm = NAN;
+
+		rato_input.body_accel_x = _body_acceleration_x;
+		rato_input.body_accel_valid = PX4_ISFINITE(_body_acceleration_x);
+		rato_input.attitude = _att_q;
+		rato_input.attitude_valid = _attitude_valid;
+		rato_input.roll_rate = _rollrate;
+		rato_input.pitch_rate = _pitchrate;
+		rato_input.rates_valid = _attitude_valid;
+
+		rato_input.nav_xy_valid = _local_pos.xy_valid;
+		rato_input.nav_v_xy_valid = _local_pos.v_xy_valid;
+		rato_input.nav_dead_reckoning = _local_pos.dead_reckoning;
+		rato_input.nav_eph = _local_pos.eph;
+		rato_input.nav_evh = _local_pos.evh;
+
+		rato_input.boost_target_roll_rad = radians(_param_fw_laun_roll_t.get());
+		rato_input.boost_target_pitch_rad = math::max(radians(_param_fw_laun_pitch_t.get()),
+						     radians(_takeoff_pitch_min.get()));
+
+		rato_input.takeoff_completed = (_current_altitude >= clearance_altitude_amsl);
+
+		const rato_launch::Output rato_output = _ratoLaunch.update(rato_input);
+
+		// Only withhold Navigator's automatic takeoff-altitude-reached detection while RatoLaunch is
+		// still actively progressing toward handover. Release it immediately on abort/safe-state so a
+		// stuck or aborted launch never blocks Commander/failsafe from taking the vehicle out of
+		// AUTO_TAKEOFF by other means.
+		_rato_launch_climbout_active = rato_input.enabled
+						&& !rato_output.use_normal_takeoff_control
+						&& (rato_output.state != rato_launch::State::LAUNCH_ABORT)
+						&& (rato_output.state != rato_launch::State::SAFE_STATE);
+
+		if (!_launch_detected && rato_output.launch_detected) {
 			_launch_detected = true;
 			_launch_global_position = global_position;
 			_takeoff_ground_alt = _current_altitude;
@@ -1666,9 +1770,8 @@ FixedwingPositionControl::control_auto_takeoff(const hrt_abstime &now, const flo
 			}
 		}
 
-		/* Set control values depending on the detection state */
-		if (_launchDetector.getLaunchDetected() > launch_detection_status_s::STATE_WAITING_FOR_LAUNCH) {
-			/* Launch has been detected, hence we have to control the plane. */
+		if (rato_output.use_normal_takeoff_control) {
+			/* RATO handover complete (or launch detection disabled): fly the normal takeoff climb-out. */
 
 			float target_airspeed = adapt_airspeed_setpoint(control_interval, takeoff_airspeed, adjusted_min_airspeed, ground_speed,
 						true);
@@ -1679,9 +1782,6 @@ FixedwingPositionControl::control_auto_takeoff(const hrt_abstime &now, const flo
 			float roll_body = getCorrectedNpfgRollSetpoint();
 			target_airspeed = _npfg.getAirspeedRef() / _eas2tas;
 
-
-			const float max_takeoff_throttle = (_launchDetector.getLaunchDetected() < launch_detection_status_s::STATE_FLYING) ?
-							   _param_fw_thr_idle.get() : _param_fw_thr_max.get();
 			const bool disable_underspeed_handling = true;
 
 			tecs_update_pitch_throttle(control_interval,
@@ -1690,19 +1790,13 @@ FixedwingPositionControl::control_auto_takeoff(const hrt_abstime &now, const flo
 						   radians(_takeoff_pitch_min.get()),
 						   radians(_param_fw_p_lim_max.get()),
 						   _param_fw_thr_min.get(),
-						   max_takeoff_throttle,
+						   _param_fw_thr_max.get(),
 						   _param_sinkrate_target.get(),
 						   _performance_model.getMaximumClimbRate(_air_density),
 						   is_low_height,
 						   disable_underspeed_handling);
 
-			if (_launchDetector.getLaunchDetected() < launch_detection_status_s::STATE_FLYING) {
-				// explicitly set idle throttle until motors are enabled
-				_att_sp.thrust_body[0] = _param_fw_thr_idle.get();
-
-			} else {
-				_att_sp.thrust_body[0] = get_tecs_thrust();
-			}
+			_att_sp.thrust_body[0] = get_tecs_thrust();
 
 			float pitch_body = get_tecs_pitch();
 			float yaw_body = _yaw; // yaw is not controlled, so set setpoint to current yaw
@@ -1713,24 +1807,30 @@ FixedwingPositionControl::control_auto_takeoff(const hrt_abstime &now, const flo
 			attitude_setpoint.copyTo(_att_sp.q_d);
 
 		} else {
-			/* Tell the attitude controller to stop integrating while we are waiting for the launch */
-			_att_sp.reset_integral = true;
+			/* RATO state machine is driving attitude/throttle directly. */
+			_att_sp.reset_integral = rato_output.reset_integral;
 
-			/* Set default roll and pitch setpoints during detection phase */
-			float roll_body = 0.0f;
-			float yaw_body = _yaw;
-			_att_sp.thrust_body[0] = _param_fw_thr_idle.get();
-			float pitch_body = radians(_takeoff_pitch_min.get());
-			roll_body = constrainRollNearGround(roll_body, _current_altitude, _takeoff_ground_alt);
-			Quatf attitude_setpoint(Eulerf(roll_body, pitch_body, yaw_body));
-			attitude_setpoint.copyTo(_att_sp.q_d);
+			if (rato_output.throttle_override) {
+				_att_sp.thrust_body[0] = rato_output.throttle_setpoint;
+			}
 
+			if (rato_output.attitude_override) {
+				// re-apply near-ground roll protection to the RATO-requested attitude
+				const Eulerf rato_euler(rato_output.attitude_setpoint);
+				const float roll_body = constrainRollNearGround(rato_euler.phi(), _current_altitude, _takeoff_ground_alt);
+				const Quatf attitude_setpoint(Eulerf(roll_body, rato_euler.theta(), rato_euler.psi()));
+				attitude_setpoint.copyTo(_att_sp.q_d);
+			}
 		}
 
-		launch_detection_status_s launch_detection_status;
+		launch_detection_status_s launch_detection_status{};
 		launch_detection_status.timestamp = now;
-		launch_detection_status.launch_detection_state = _launchDetector.getLaunchDetected();
+		launch_detection_status.launch_detection_state = mapRatoStateToLegacyLaunchDetectionState(rato_output.state);
 		_launch_detection_status_pub.publish(launch_detection_status);
+
+		rato_launch_status_s rato_status{};
+		_ratoLaunch.fillStatus(rato_status);
+		_rato_launch_status_pub.publish(rato_status);
 	}
 
 	_flaps_setpoint = _param_fw_flaps_to_scl.get();
@@ -2823,9 +2923,10 @@ FixedwingPositionControl::reset_takeoff_state()
 {
 	_runway_takeoff.reset();
 
-	_launchDetector.reset();
+	_ratoLaunch.reset(hrt_absolute_time());
 
 	_launch_detected = false;
+	_rato_launch_climbout_active = false;
 
 	_takeoff_ground_alt = _current_altitude;
 }

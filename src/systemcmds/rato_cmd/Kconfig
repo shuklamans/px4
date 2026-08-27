@@ -1,0 +1,5 @@
+menuconfig SYSTEMCMDS_RATO_CMD
+	bool "rato_cmd"
+	default n
+	---help---
+		Enable support for rato_cmd

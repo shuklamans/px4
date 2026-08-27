@@ -80,6 +80,7 @@ px4_add_romfs_files(
 	4006_gz_px4vision
 	4008_gz_advanced_plane
 	4009_gz_r1_rover
+
 	4010_gz_x500_mono_cam
 	4011_gz_lawnmower
 	4012_gz_rover_ackermann
@@ -92,6 +93,7 @@ px4_add_romfs_files(
 	4019_gz_x500_gimbal
 	4020_gz_tiltrotor
 	4021_gz_x500_flow
+	4022_gz_custom_plane
 
 	6011_gazebo-classic_typhoon_h480
 	6011_gazebo-classic_typhoon_h480.post

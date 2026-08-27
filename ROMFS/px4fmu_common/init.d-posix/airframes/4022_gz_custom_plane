@@ -1,0 +1,199 @@
+#!/bin/sh
+#
+# @name custom plane RATO SITL
+#
+# @type Fixed Wing
+#
+# Fixed-wing with RATO (Rocket-Assisted Takeoff) launch detection.
+# Uses the custom model with RATOLaunch and HolddownRelease Gazebo plugins.
+#
+# Launch procedure (once armed, in AUTO_TAKEOFF, and the state machine has reached
+# PRE_LAUNCH_CHECK -- check `rato_launch_status` state/go_authorized to confirm):
+#   1. Authorize the launch sequence:
+#        rato_cmd go
+#      Without this the sequence times out (FW_LAUN_AUTH_T) and aborts on its own; the gz
+#      ignition topic below does nothing until the state machine is past PRE_LAUNCH_CHECK.
+#   2. Fire the simulated booster (this is what the state machine's body-acceleration
+#      threshold actually detects to declare RATO_LAUNCHED):
+#        gz topic -t /px4/parikshit_0/rato_ignition -m gz.msgs.Boolean -p 'data: true'
+#
+
+. ${R}etc/init.d/rc.fw_defaults
+
+PX4_SIMULATOR=${PX4_SIMULATOR:=gz}
+PX4_GZ_WORLD=${PX4_GZ_WORLD:=rato}
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=custom_plane}
+
+param set-default SIM_GZ_EN 1
+
+param set-default SENS_EN_ARSPDSIM 1
+
+param set-default FW_LND_ANG 8
+# Airspeed filtering and wind handling
+param set-default ASPD_SCALE_1 1.0
+param set-default ASPD_BETA_NOISE 4.0
+param set-default ASPD_TAS_GATE 4.0
+param set-default ASPD_DO_CHECKS 3
+param set-default ASPD_FALLBACK_GW 1
+param set-default EKF2_ARSP_THR 0.8
+param set-default EKF2_VEL_LIM 200.0
+
+# Trim settings
+param set-default FW_PSP_OFF -2.5
+param set-default FW_AIRSPD_TRIM 122.5
+param set-default FW_AIRSPD_MIN 50
+param set-default FW_AIRSPD_MAX 180
+param set-default FW_AIRSPD_STALL 35
+
+param set-default FW_THR_TRIM 0.5
+param set-default FW_THR_MIN 0.20
+param set-default FW_THR_MAX 0.85
+
+param set-default FW_T_CLMB_MAX 20.0
+param set-default FW_T_CLMB_R_SP 20.0
+param set-default FW_T_SINK_MAX 15.0
+param set-default FW_T_SINK_R_SP 15.0
+
+# Rate Controller: PID parameters
+param set-default FW_RR_FF 0.35
+param set-default FW_RR_P 0.205
+param set-default FW_RR_I 0.1
+param set-default FW_RR_D 0.010
+param set-default FW_RR_IMAX 0.2
+
+param set-default FW_PR_FF 0.05
+param set-default FW_PR_P 0.09
+param set-default FW_PR_I 0.075
+param set-default FW_PR_D 0.0
+param set-default FW_PR_IMAX 0.2
+
+param set-default FW_YR_FF 0.65
+param set-default FW_YR_P 0.065
+param set-default FW_YR_I 0.1
+param set-default FW_YR_D 0.020
+param set-default FW_RLL_TO_YAW_FF 0.15
+param set-default FW_YR_IMAX 0.8
+
+# Attitude Controller: P parameters
+param set-default FW_P_TC 0.2
+param set-default FW_R_TC 0.2
+
+# Pitch and Roll ,maximum setpoint limits
+param set-default FW_P_LIM_MAX 30.0
+param set-default FW_P_LIM_MIN -30.0
+param set-default FW_R_LIM 60.0
+
+# TECS tuning parameters
+param set-default FW_T_TAS_TC 50.0
+param set-default FW_T_ALT_TC 25.0
+
+param set-default FW_T_SPDWEIGHT 0.5
+
+param set-default FW_T_SEB_R_FF 1.0
+param set-default FW_T_RLL2THR 15.0
+
+param set-default FW_T_THR_DAMPING 0.30
+param set-default FW_T_THR_INTEG 0.01
+param set-default FW_T_STE_R_TC 1.1
+
+param set-default FW_T_SPD_DEV_STD 0.5
+param set-default FW_T_SPD_PRC_STD 0.5
+param set-default FW_T_SPD_STD 10.0
+
+param set-default FW_T_PTCH_DAMP 0.15
+param set-default FW_T_I_GAIN_PIT 0.1
+
+param set-default FW_T_HRATE_FF 0.3
+
+# NPFG Tuning
+param set-default NPFG_PERIOD 30
+
+# Landing parameters
+param set-default FW_LND_ANG 5
+param set-default FW_LND_FL_PMIN 9.5
+param set-default FW_LND_FL_PMAX 20
+param set-default FW_LND_FLALT 5
+
+param set-default MIS_TAKEOFF_ALT 500
+param set-default MIS_DIST_1WP 2000
+
+param set NAV_ACC_RAD 50 # Acceptance radius
+param set NAV_LOITER_RAD 2000 # Orbit radius
+param set NAV_FW_ALT_RAD 25 # Altitude acceptance radius
+
+
+
+param set-default NAV_DLL_ACT 0
+param set-default COM_RCL_EXCEPT 7
+
+
+
+# Disable runway takeoff - using RATO launch instead
+param set-default RWTO_TKOFF 0
+param set-default FD_ESCS_EN 0
+param set-default FD_ACT_EN 0
+
+# --- RATO launch state machine (v2 parameter set) ---
+# Ported from the pre-v2 FW_LAUN_* naming. Params without a v2 equivalent
+# (launch type / accel source / rail-launch / abort action / hold timeout) are
+# dropped and fall back to the vetted rato_launch defaults.
+param set-default FW_LAUN_DETCN_ON 1
+param set-default FW_LAUN_THR 1.0
+param set-default FW_LAUN_RPM_THR 0
+param set-default FW_LAUN_SPOL_T 60
+param set-default FW_LAUN_RTO_A 20
+param set-default FW_LAUN_RTO_AT 0.10
+param set-default FW_LAUN_BOUT_A 15
+param set-default FW_LAUN_BMAX_T 3.0
+param set-default FW_LAUN_STAB_T 2.0
+
+# Clearance altitude uses MIS_TAKEOFF_ALT (navigator default takeoff altitude)
+param set-default MIS_TAKEOFF_ALT 25
+param set-default SDLOG_UTC_OFFSET 330
+param set-default SDLOG_PROFILE 529
+
+
+# ----------------------------------------------------------
+# Control Surface Mixer Configuration
+param set-default CA_SV_CS_COUNT 4
+
+# Left Aileron (servo_0)
+param set-default CA_SV_CS0_TYPE 1    	# Left aileron type
+param set-default CA_SV_CS0_TRQ_R -0.5  # Roll torque (negative for left)
+
+# Right Aileron (servo_1)
+param set-default CA_SV_CS1_TYPE 2    	# Right aileron type
+param set-default CA_SV_CS1_TRQ_R 0.5   # Roll torque (positive for right)
+
+# Left Ruddervator (servo_2) - Acts as both elevator and rudder
+param set-default CA_SV_CS2_TYPE 7    	# Left V-Tail
+param set-default CA_SV_CS2_TRQ_P 0.5   # Pitch torque contribution
+param set-default CA_SV_CS2_TRQ_Y -0.5  # Yaw torque contribution (negative for left)
+
+# Right Ruddervator (servo_3) - Acts as both elevator and rudder
+param set-default CA_SV_CS3_TYPE 8    	# Right V-Tail
+param set-default CA_SV_CS3_TRQ_P 0.5   # Pitch torque contribution
+param set-default CA_SV_CS3_TRQ_Y 0.5   # Yaw torque contribution (positive for right)
+
+
+param set-default SIM_GZ_EC_FUNC1 101
+param set-default SIM_GZ_EC_MIN1 0
+param set-default SIM_GZ_EC_MAX1 1
+
+param set-default SIM_GZ_SV_FUNC1 201
+param set-default SIM_GZ_SV_FUNC2 202
+param set-default SIM_GZ_SV_FUNC3 203
+param set-default SIM_GZ_SV_FUNC4 204
+param set-default SIM_GZ_SV_FUNC5 205
+param set-default SIM_GZ_SV_FUNC6 206
+
+param set-default FD_ESCS_EN 0
+
+# Enable Control Allocation Motor 1 to output channel 1
+param set-default CA_ROTOR_COUNT 1
+param set-default CA_ROTOR0_PX 0.0
+param set-default CA_ROTOR0_PY 0.0
+param set-default CA_ROTOR0_PZ 0.0
+param set-default CA_ROTOR0_AX 1.0
+param set-default CA_ROTOR0_AY 0.0
+param set-default CA_ROTOR0_AZ 0.0

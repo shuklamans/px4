@@ -47,7 +47,7 @@
 #ifndef FIXEDWINGPOSITIONCONTROL_HPP_
 #define FIXEDWINGPOSITIONCONTROL_HPP_
 
-#include "launchdetection/LaunchDetector.h"
+#include "launchdetection/RatoLaunch.hpp"
 #include "runway_takeoff/RunwayTakeoff.h"
 #include <lib/fw_performance_model/PerformanceModel.hpp>
 
@@ -82,6 +82,8 @@
 #include <uORB/topics/position_controller_landing_status.h>
 #include <uORB/topics/position_controller_status.h>
 #include <uORB/topics/position_setpoint_triplet.h>
+#include <uORB/topics/rato_launch_command.h>
+#include <uORB/topics/rato_launch_status.h>
 #include <uORB/topics/tecs_status.h>
 #include <uORB/topics/trajectory_setpoint.h>
 #include <uORB/topics/vehicle_air_data.h>
@@ -105,7 +107,7 @@
 
 #endif // CONFIG_FIGURE_OF_EIGHT
 
-using namespace launchdetection;
+using namespace rato_launch;
 using namespace runwaytakeoff;
 using namespace time_literals;
 
@@ -215,6 +217,7 @@ private:
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _vehicle_command_sub{ORB_ID(vehicle_command)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
+	uORB::Subscription _rato_launch_command_sub{ORB_ID(rato_launch_command)};
 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
 
 	uORB::Publication<vehicle_attitude_setpoint_s> _attitude_sp_pub;
@@ -224,6 +227,7 @@ private:
 	uORB::Publication<position_controller_landing_status_s>	_pos_ctrl_landing_status_pub{ORB_ID(position_controller_landing_status)};
 	uORB::Publication<tecs_status_s> _tecs_status_pub{ORB_ID(tecs_status)};
 	uORB::Publication<launch_detection_status_s> _launch_detection_status_pub{ORB_ID(launch_detection_status)};
+	uORB::Publication<rato_launch_status_s> _rato_launch_status_pub{ORB_ID(rato_launch_status)};
 	uORB::PublicationMulti<orbit_status_s> _orbit_status_pub{ORB_ID(orbit_status)};
 	uORB::Publication<landing_gear_s> _landing_gear_pub {ORB_ID(landing_gear)};
 	uORB::Publication<normalized_unsigned_setpoint_s> _flaps_setpoint_pub{ORB_ID(flaps_setpoint)};
@@ -284,6 +288,12 @@ private:
 	float _body_acceleration_x{0.f};
 	float _body_velocity_x{0.f};
 
+	// full attitude and body roll/pitch rate, cached for the RATO launch state machine
+	matrix::Quatf _att_q{};
+	float _rollrate{0.f};
+	float _pitchrate{0.f};
+	bool _attitude_valid{false};
+
 	MapProjection _global_local_proj_ref{};
 
 	float _reference_altitude{NAN}; // [m AMSL] altitude of the local projection reference point
@@ -317,11 +327,16 @@ private:
 	// [m] ground altitude AMSL where the plane was launched
 	float _takeoff_ground_alt{0.0f};
 
-	// class handling launch detection methods for fixed-wing takeoff
-	LaunchDetector _launchDetector;
+	// state machine handling RATO (rocket-assisted takeoff) launch detection and sequencing
+	RatoLaunch _ratoLaunch;
 
-	// true if a launch, specifically using the launch detector, has been detected
+	// true if a launch, specifically using the RATO launch state machine, has been detected
 	bool _launch_detected{false};
+
+	// true while RatoLaunch is enabled and still actively driving the climb-out (i.e. has not yet
+	// requested normal takeoff control); published on position_controller_status so Navigator can
+	// withhold automatic takeoff-altitude-reached detection until the handover actually happens
+	bool _rato_launch_climbout_active{false};
 
 	// [deg] global position of the vehicle at the time launch is detected (using launch detector)
 	Vector2d _launch_global_position{0, 0};
@@ -1051,7 +1066,9 @@ private:
 		(ParamFloat<px4::params::FW_TKO_AIRSPD>) _param_fw_tko_airspd,
 
 		(ParamFloat<px4::params::RWTO_PSP>) _param_rwto_psp,
-		(ParamBool<px4::params::FW_LAUN_DETCN_ON>) _param_fw_laun_detcn_on
+		(ParamBool<px4::params::FW_LAUN_DETCN_ON>) _param_fw_laun_detcn_on,
+		(ParamFloat<px4::params::FW_LAUN_ROLL_T>) _param_fw_laun_roll_t,
+		(ParamFloat<px4::params::FW_LAUN_PITCH_T>) _param_fw_laun_pitch_t
 	)
 
 };
